@@ -207,7 +207,11 @@ jobs:
           api = spec.get("model_api") or ""
           provider, _, name = api.partition("/")
           base = (spec.get("model_base_url") or "").rstrip("/")
-          if provider != "openai-compatible" or not base:
+          if provider == "openai-compatible" and not base:
+              print(f"MODEL BASE URL MISSING: {api!r} needs model_base_url, e.g. https://openrouter.ai/api/v1")
+              print("Refusing to run 29 matrix jobs that eval/run.py would reject at once.")
+              sys.exit(1)
+          if provider != "openai-compatible":
               print(f"model_api {api!r}: no endpoint catalog to check; continuing")
               sys.exit(0)
           try:
@@ -249,19 +253,23 @@ jobs:
         # Command shape from ple/eval/README.md ("Run the dev set"):
         #   uv run python eval/run.py <entry> --env-file local.env [--tasks id]
         # --trials 1: one task per job; parallelism comes from the matrix.
-        # Exit code is recorded, not fatal here: eval/run.py exits 1 when a
-        # task is unmeasured, and the combine job is the one that fails the
-        # workflow if anything is missing. results.json is checkpointed
-        # every 30 s, so even a job killed at the ceiling leaves evidence.
-        continue-on-error: true
+        # This step FAILS the job when eval fails (no continue-on-error):
+        # run 47891733467 proved a silent green job hides 0 evaluated tasks.
+        # The exit code is still recorded first, and the upload step runs
+        # with if: always(), so results.json / harbor.log still land.
+        # mkdir -p first: eval dies before creating the out dir when the
+        # submission is invalid, and the exit-code write must not fail too.
         run: |
+          mkdir -p 'runs/${{ matrix.task }}'
           set +e
           uv run python eval/run.py ../entry-run \
             --env-file local.env \
             --tasks '${{ matrix.task }}' \
             --out 'runs/${{ matrix.task }}' \
             --trials 1
-          echo "$?" > 'runs/${{ matrix.task }}/eval-exit-code.txt'
+          rc=$?
+          echo "$rc" > 'runs/${{ matrix.task }}/eval-exit-code.txt'
+          exit $rc
 
       - name: Upload run output
         if: always()
