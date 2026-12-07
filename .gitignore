@@ -1,0 +1,12 @@
+# Keys and local env files: never committed (kit convention).
+.env
+*.env
+local.env
+
+# Local eval output if eval/run.py is ever run against this checkout.
+runs/
+
+# Python.
+__pycache__/
+*.py[cod]
+.venv/

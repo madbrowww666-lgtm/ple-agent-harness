@@ -1,0 +1,382 @@
+# PLE dev-set eval on GitHub Actions (free for public repositories).
+#
+# Why this shape: a GitHub-hosted job is capped at 6 hours and a dev task may
+# use its full 360-minute agent budget, so the 29 tasks run as a matrix of
+# single-task jobs (20 run concurrently on the Free plan). A final `combine`
+# job merges every task's exported artifacts into one entry tree with the
+# kit's own tooling and re-checks it. See RUNBOOK_GITHUB_ACTIONS.md in the
+# harness workspace for the full procedure and the honest list of risks.
+#
+# The eval runs on OUR OWN model (the rules allow generating artifacts/ with
+# any model, then committing with model_api set to a google-cloud/<id>):
+# each matrix job builds a throwaway copy of the entry whose submission.yaml
+# model_api is rewritten to the workflow input. The committed entry keeps
+# model_api: google-cloud/gpt-oss-120b. The kit records the run harness's
+# digest in artifacts/manifest.json, so `kit artifacts` will warn that the
+# manifest does not match the committed harness — that warning is the
+# documented, sanctioned consequence of the model swap (competition rules,
+# "generate artifacts with your own model, then set model_api").
+#
+# Required repository secrets (Settings > Secrets and variables > Actions):
+#   HF_TOKEN        read token of the Hugging Face account that has been
+#                   GRANTED access to the gated dataset
+#                   google/physical-engineerings-last-exam (eval downloads
+#                   the 29 dev tasks from it; without access the run stops
+#                   with a GatedRepoError).
+#   MODEL_API_KEY   key for the model named by the run_model_api input
+#                   (for openai/<model> entries OPENAI_API_KEY is read
+#                   instead — set that secret too/instead as applicable).
+# Optional secrets (judge for rubric / checks-judge tasks):
+#   JUDGE_BASE_URL + JUDGE_API_KEY   an OpenAI-compatible endpoint.
+#                   Set both or neither: eval/run.py refuses a key without
+#                   its endpoint. With neither set, the run's own model is
+#                   used as judge (scores then approximate the leaderboard's
+#                   Claude Opus 5.5 judge).
+
+name: PLE dev-set eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      ple_ref:
+        description: "google-research/ple ref to run the kit from (default: the commit of our local clone)"
+        required: true
+        default: "5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2"
+      run_model_api:
+        description: "Model for the artifact-generating run, e.g. openai/<model> or openai-compatible/<model>. The id must match the provider's catalog EXACTLY: OpenRouter's 'latest' aliases carry a '~' prefix that the kit's model-name rule rejects, so use the concrete versioned id instead."
+        required: true
+        default: "openai-compatible/recursive/flint-v1.1:free"
+      model_base_url:
+        description: "Base URL for openai-compatible/<model> (leave empty for openai/<model>)"
+        required: false
+        default: ""
+      tasks:
+        description: "Comma-separated dev task ids to run (empty = all 29)"
+        required: false
+        default: ""
+      judge_model:
+        description: "Judge model name passed to eval/run.py"
+        required: false
+        default: "claude-opus-5-5"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ple-eval
+  cancel-in-progress: false
+
+jobs:
+  setup:
+    name: Resolve dev task list
+    runs-on: ubuntu-latest
+    outputs:
+      tasks: ${{ steps.ids.outputs.tasks }}
+    steps:
+      - name: Check out the PLE kit
+        uses: actions/checkout@v4
+        with:
+          repository: google-research/ple
+          ref: ${{ inputs.ple_ref }}
+          path: ple
+
+      - name: Install uv
+        run: curl -LsSf https://astral.sh/uv/install.sh | sh
+
+      - name: Extract task ids from eval/dev_set.yaml
+        id: ids
+        working-directory: ple
+        run: |
+          cat > /tmp/list_tasks.py <<'PYEOF'
+          import json, os, yaml
+          ids = [t["id"] for t in yaml.safe_load(open("eval/dev_set.yaml"))["tasks"]]
+          wanted = [s.strip() for s in os.environ.get("WANTED", "").split(",") if s.strip()]
+          if wanted:
+              unknown = [w for w in wanted if w not in ids]
+              if unknown:
+                  raise SystemExit(f"not dev tasks: {unknown}")
+              ids = [i for i in ids if i in wanted]
+          print(f"running {len(ids)} task(s)")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write("tasks=" + json.dumps(ids) + "\n")
+          PYEOF
+          WANTED='${{ inputs.tasks }}' uv run python /tmp/list_tasks.py
+
+  validate:
+    name: Kit-validate the entry (fast smoke, no Docker eval)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out this entry
+        uses: actions/checkout@v4
+        with:
+          path: entry
+
+      - name: Check out the PLE kit
+        uses: actions/checkout@v4
+        with:
+          repository: google-research/ple
+          ref: ${{ inputs.ple_ref }}
+          path: ple
+
+      - name: Install uv
+        run: curl -LsSf https://astral.sh/uv/install.sh | sh
+
+      - name: kit validate
+        working-directory: ple
+        # Same command recorded in VERIFIER_LOG.md for the local kit:
+        # "python -m kit validate ../my-harness2" -> ok line, exit 0.
+        run: uv run python -m kit validate ../entry
+
+  eval:
+    name: "Eval task: ${{ matrix.task }}"
+    needs: [setup, validate]
+    runs-on: ubuntu-latest
+    # A dev task may use its full 360-minute agent budget; the hosted-job
+    # ceiling is 360 minutes, so leave only a small margin for setup/upload.
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ${{ fromJSON(needs.setup.outputs.tasks) }}
+    steps:
+      - name: Check out this entry
+        uses: actions/checkout@v4
+        with:
+          path: entry-src
+
+      - name: Check out the PLE kit
+        uses: actions/checkout@v4
+        with:
+          repository: google-research/ple
+          ref: ${{ inputs.ple_ref }}
+          path: ple
+
+      - name: Free disk space (task/world images are large)
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Install uv and Harbor 0.20.0
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          # Exact install line from ple/eval/README.md ("Before you run").
+          uv tool install harbor==0.20.0 --with websockets
+
+      - name: Build the throwaway run copy (model_api swapped to our own model)
+        run: |
+          cp -r entry-src entry-run
+          rm -rf entry-run/.git entry-run/.github entry-run/artifacts entry-run/runs
+          cat > /tmp/swap_model.py <<'PYEOF'
+          import sys, yaml
+          path, model_api, base_url = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(path) as fh:
+              spec = yaml.safe_load(fh)
+          spec["model_api"] = model_api
+          if base_url:
+              spec["model_base_url"] = base_url
+          with open(path, "w") as fh:
+              yaml.safe_dump(spec, fh, sort_keys=False)
+          print("run copy model_api:", spec["model_api"])
+          PYEOF
+          cd ple && uv run python /tmp/swap_model.py \
+            ../entry-run/submission.yaml \
+            '${{ inputs.run_model_api }}' \
+            '${{ inputs.model_base_url }}'
+          cd ../entry-run
+          git init -q -b main
+          git config user.name "PLE eval (GitHub Actions)"
+          git config user.email "actions@localhost"
+          git add -A && git commit -qm "run copy for dev-set eval"
+
+      - name: Pre-flight — the run model must exist at its endpoint
+        working-directory: ple
+        # Smoke run #1 (2026-12-04) scored 0.0 / unmeasured for a dumb
+        # reason: the dispatched id 'recursive/flint-latest:free' does not
+        # exist on OpenRouter (the alias is '~recursive/flint-latest:free',
+        # and the kit's model-name rule rejects '~'), so the harness's
+        # first model call 404'd and it exited before any output. Check
+        # the catalog here and fail in seconds instead of inside a
+        # 355-minute matrix job. Only a CONFIRMED absence fails the job;
+        # an unreachable catalog just warns.
+        run: |
+          cat > /tmp/check_model.py <<'PYEOF'
+          import json, sys, urllib.request, yaml
+          spec = yaml.safe_load(open("../entry-run/submission.yaml"))
+          api = spec.get("model_api") or ""
+          provider, _, name = api.partition("/")
+          base = (spec.get("model_base_url") or "").rstrip("/")
+          if provider != "openai-compatible" or not base:
+              print(f"model_api {api!r}: no endpoint catalog to check; continuing")
+              sys.exit(0)
+          try:
+              with urllib.request.urlopen(base + "/models", timeout=30) as fh:
+                  ids = {m["id"] for m in json.load(fh)["data"]}
+          except Exception as exc:
+              print(f"warning: could not fetch {base}/models ({exc}); continuing unchecked")
+              sys.exit(0)
+          if name not in ids:
+              stem = name.split("/")[0].split(":")[0]
+              near = [i for i in sorted(ids) if stem in i][:5]
+              print(f"MODEL NOT FOUND: {name!r} is not listed at {base}/models")
+              print(f"similar ids: {near}")
+              sys.exit(1)
+          print(f"model ok: {name!r} is listed at {base}/models")
+          PYEOF
+          uv run python /tmp/check_model.py
+
+      - name: Write local.env from secrets (never committed; ple/.gitignore covers *.env)
+        working-directory: ple
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          JUDGE_BASE_URL: ${{ secrets.JUDGE_BASE_URL }}
+          JUDGE_API_KEY: ${{ secrets.JUDGE_API_KEY }}
+        run: |
+          : > local.env
+          echo "HF_TOKEN=$HF_TOKEN" >> local.env
+          [ -n "$MODEL_API_KEY" ] && echo "MODEL_API_KEY=$MODEL_API_KEY" >> local.env
+          [ -n "$OPENAI_API_KEY" ] && echo "OPENAI_API_KEY=$OPENAI_API_KEY" >> local.env
+          [ -n "$JUDGE_BASE_URL" ] && echo "JUDGE_BASE_URL=$JUDGE_BASE_URL" >> local.env
+          [ -n "$JUDGE_API_KEY" ] && echo "JUDGE_API_KEY=$JUDGE_API_KEY" >> local.env
+          echo "JUDGE_MODEL=${{ inputs.judge_model }}" >> local.env
+          echo "wrote $(wc -l < local.env) env lines (values not shown)"
+
+      - name: Run the dev task
+        working-directory: ple
+        # Command shape from ple/eval/README.md ("Run the dev set"):
+        #   uv run python eval/run.py <entry> --env-file local.env [--tasks id]
+        # --trials 1: one task per job; parallelism comes from the matrix.
+        # Exit code is recorded, not fatal here: eval/run.py exits 1 when a
+        # task is unmeasured, and the combine job is the one that fails the
+        # workflow if anything is missing. results.json is checkpointed
+        # every 30 s, so even a job killed at the ceiling leaves evidence.
+        continue-on-error: true
+        run: |
+          set +e
+          uv run python eval/run.py ../entry-run \
+            --env-file local.env \
+            --tasks '${{ matrix.task }}' \
+            --out 'runs/${{ matrix.task }}' \
+            --trials 1
+          echo "$?" > 'runs/${{ matrix.task }}/eval-exit-code.txt'
+
+      - name: Upload run output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-${{ matrix.task }}
+          path: |
+            ple/runs/${{ matrix.task }}/results.json
+            ple/runs/${{ matrix.task }}/export.json
+            ple/runs/${{ matrix.task }}/eval-exit-code.txt
+            ple/runs/${{ matrix.task }}/artifacts/**
+            ple/runs/${{ matrix.task }}/attempt1/harbor.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  combine:
+    name: Merge artifacts and kit-check the assembled entry
+    needs: [eval]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Check out this entry
+        uses: actions/checkout@v4
+        with:
+          path: entry-final
+
+      - name: Check out the PLE kit
+        uses: actions/checkout@v4
+        with:
+          repository: google-research/ple
+          ref: ${{ inputs.ple_ref }}
+          path: ple
+
+      - name: Install uv
+        run: curl -LsSf https://astral.sh/uv/install.sh | sh
+
+      - name: Download all task runs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: run-*
+          path: runs-dl
+
+      - name: Merge each run's artifacts into the entry
+        # Documented recovery path (ple/docs/artifacts.md):
+        #   uv run python -m kit artifacts <entry> --from <run dir>
+        working-directory: ple
+        run: |
+          for d in ../runs-dl/run-*; do
+            echo "== merging $d"
+            uv run python -m kit artifacts ../entry-final --from "$d"
+          done
+
+      - name: Commit the assembled entry inside the runner
+        working-directory: entry-final
+        run: |
+          git init -q -b main
+          git config user.name "PLE eval (GitHub Actions)"
+          git config user.email "actions@localhost"
+          git add -A && git commit -qm "entry + dev-set artifacts (GitHub Actions eval)"
+
+      - name: kit artifacts review
+        working-directory: ple
+        run: uv run python -m kit artifacts ../entry-final | tee kit-artifacts.log
+
+      - name: kit check (builds and smoke-tests the harness in Docker)
+        working-directory: ple
+        run: uv run python -m kit check ../entry-final | tee kit-check.log
+
+      - name: Summarize scores and fail if any task is unmeasured
+        run: |
+          cat > /tmp/summarize.py <<'PYEOF'
+          # results.json schema (ple/eval/run.py, write_results): top-level
+          # "tasks" is a LIST of per-task dicts with id/score/measured/status,
+          # plus top-level "unmeasured": [ids] and "complete": bool.
+          import glob, json, os, sys
+          rows, unmeasured = [], []
+          for path in sorted(glob.glob("runs-dl/run-*/results.json")):
+              data = json.load(open(path))
+              for t in data.get("tasks", []):
+                  rows.append((t["id"], t.get("score"), t.get("status", "?")))
+                  if not t.get("measured"):
+                      unmeasured.append(t["id"])
+          lines = ["| task | score | status |", "|---|---|---|"]
+          lines += [f"| {t} | {s} | {st} |" for t, s, st in rows]
+          scored = [s for _, s, _ in rows if isinstance(s, (int, float))]
+          mean = sum(scored) / len(scored) if scored else 0.0
+          lines.append(
+              f"\nMeasured: {len(rows) - len(unmeasured)}/{len(rows)} tasks"
+              f" — mean over all rows (unmeasured count as 0): {mean:.4f}"
+          )
+          if unmeasured:
+              lines.append(f"UNMEASURED: {unmeasured}")
+          if not rows:
+              lines.append("NO results.json FOUND — every eval job failed early.")
+          report = "\n".join(lines)
+          print(report)
+          with open("combine-summary.md", "w") as fh:
+              fh.write(report + "\n")
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a") as fh:
+                  fh.write(report + "\n")
+          sys.exit(1 if (unmeasured or not rows) else 0)
+          PYEOF
+          python3 /tmp/summarize.py
+
+      - name: Upload the assembled entry's artifacts and reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: entry-final
+          path: |
+            entry-final/artifacts/**
+            combine-summary.md
+            ple/kit-artifacts.log
+            ple/kit-check.log
+          if-no-files-found: warn
+          retention-days: 30
