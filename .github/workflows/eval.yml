@@ -258,7 +258,13 @@ jobs:
           except Exception as exc:
               print(f"warning: could not fetch {base}/models ({exc}); continuing unchecked")
               sys.exit(0)
-          if name not in ids:
+          # Google-style catalogs (AI Studio) list ids as 'models/<id>'
+          # while callers use the bare id; compare both sides with a
+          # single leading 'models/' stripped. OpenRouter ids carry no
+          # such prefix, so this normalization is a no-op there.
+          def norm(i):
+              return i[7:] if i.startswith("models/") else i
+          if norm(name) not in {norm(i) for i in ids}:
               stem = name.split("/")[0].split(":")[0]
               near = [i for i in sorted(ids) if stem in i][:5]
               print(f"MODEL NOT FOUND: {name!r} is not listed at {base}/models")
