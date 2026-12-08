@@ -34,6 +34,11 @@
 #   MODEL_API_KEY   key for the model named by the run_model_api input
 #                   (for openai/<model> entries OPENAI_API_KEY is read
 #                   instead — set that secret too/instead as applicable).
+#   GEMINI_API_KEY  Google AI Studio key. Selected via the key_source
+#                   dispatch input (=gemini): written to local.env as
+#                   MODEL_API_KEY (the var the kit expects for
+#                   openai-compatible/<model>) and sent as the Bearer
+#                   key for the catalog pre-flight.
 # Optional secrets (judge for rubric / checks-judge tasks):
 #   JUDGE_BASE_URL + JUDGE_API_KEY   an OpenAI-compatible endpoint.
 #                   Set both or neither: eval/run.py refuses a key without
@@ -58,6 +63,14 @@ on:
         description: "Base URL for openai-compatible/<model> (leave empty for openai/<model>)"
         required: false
         default: ""
+      key_source:
+        description: "Which secret supplies the run model's key: openrouter = MODEL_API_KEY secret (OpenRouter), gemini = GEMINI_API_KEY secret (Google AI Studio). Either way the key lands in local.env as MODEL_API_KEY."
+        required: true
+        type: choice
+        options:
+          - openrouter
+          - gemini
+        default: "openrouter"
       tasks:
         description: "Comma-separated dev task ids to run (empty = all 29). Batch mode: pass only 3-4 ids per dispatch — the free OpenRouter tier allows 50 model requests/day."
         required: false
@@ -203,6 +216,10 @@ jobs:
 
       - name: Pre-flight — the run model must exist at its endpoint
         working-directory: ple
+        env:
+          MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          KEY_SOURCE: ${{ inputs.key_source }}
         # Smoke run #1 (2026-12-04) scored 0.0 / unmeasured for a dumb
         # reason: the dispatched id 'recursive/flint-latest:free' does not
         # exist on OpenRouter (the alias is '~recursive/flint-latest:free',
@@ -213,7 +230,7 @@ jobs:
         # an unreachable catalog just warns.
         run: |
           cat > /tmp/check_model.py <<'PYEOF'
-          import json, sys, urllib.request, yaml
+          import json, os, sys, urllib.request, yaml
           spec = yaml.safe_load(open("../entry-run/submission.yaml"))
           api = spec.get("model_api") or ""
           provider, _, name = api.partition("/")
@@ -225,8 +242,18 @@ jobs:
           if provider != "openai-compatible":
               print(f"model_api {api!r}: no endpoint catalog to check; continuing")
               sys.exit(0)
+          req = urllib.request.Request(base + "/models")
+          # key_source=gemini: AI Studio's catalog requires auth, so send
+          # the selected key as Bearer (the value is never printed); an
+          # auth failure lands in the warn-only branch below, like any
+          # other unreachable catalog. key_source=openrouter keeps the
+          # historical unauthenticated request, byte-identical.
+          if os.environ.get("KEY_SOURCE") == "gemini":
+              key = os.environ.get("GEMINI_API_KEY") or ""
+              if key:
+                  req.add_header("Authorization", "Bearer " + key)
           try:
-              with urllib.request.urlopen(base + "/models", timeout=30) as fh:
+              with urllib.request.urlopen(req, timeout=30) as fh:
                   ids = {m["id"] for m in json.load(fh)["data"]}
           except Exception as exc:
               print(f"warning: could not fetch {base}/models ({exc}); continuing unchecked")
@@ -246,13 +273,29 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           MODEL_API_KEY: ${{ secrets.MODEL_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          KEY_SOURCE: ${{ inputs.key_source }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           JUDGE_BASE_URL: ${{ secrets.JUDGE_BASE_URL }}
           JUDGE_API_KEY: ${{ secrets.JUDGE_API_KEY }}
         run: |
           : > local.env
           echo "HF_TOKEN=$HF_TOKEN" >> local.env
-          [ -n "$MODEL_API_KEY" ] && echo "MODEL_API_KEY=$MODEL_API_KEY" >> local.env
+          # key_source selects WHICH secret fills MODEL_API_KEY — the var
+          # the kit expects for openai-compatible/<model> runs
+          # (ple/eval/README.md: "its key is MODEL_API_KEY"). openrouter:
+          # secrets.MODEL_API_KEY (historical behaviour, unchanged);
+          # gemini: secrets.GEMINI_API_KEY written under the same name.
+          # Values are never echoed; only line counts are printed.
+          if [ "$KEY_SOURCE" = "gemini" ]; then
+            if [ -z "$GEMINI_API_KEY" ]; then
+              echo "key_source=gemini but secrets.GEMINI_API_KEY is empty" >&2
+              exit 1
+            fi
+            echo "MODEL_API_KEY=$GEMINI_API_KEY" >> local.env
+          else
+            [ -n "$MODEL_API_KEY" ] && echo "MODEL_API_KEY=$MODEL_API_KEY" >> local.env
+          fi
           [ -n "$OPENAI_API_KEY" ] && echo "OPENAI_API_KEY=$OPENAI_API_KEY" >> local.env
           [ -n "$JUDGE_BASE_URL" ] && echo "JUDGE_BASE_URL=$JUDGE_BASE_URL" >> local.env
           [ -n "$JUDGE_API_KEY" ] && echo "JUDGE_API_KEY=$JUDGE_API_KEY" >> local.env
