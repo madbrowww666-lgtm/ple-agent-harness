@@ -2,10 +2,18 @@
 #
 # Why this shape: a GitHub-hosted job is capped at 6 hours and a dev task may
 # use its full 360-minute agent budget, so the 29 tasks run as a matrix of
-# single-task jobs (20 run concurrently on the Free plan). A final `combine`
-# job merges every task's exported artifacts into one entry tree with the
-# kit's own tooling and re-checks it. See RUNBOOK_GITHUB_ACTIONS.md in the
-# harness workspace for the full procedure and the honest list of risks.
+# single-task jobs. A final `combine` job merges every task's exported
+# artifacts into one entry tree with the kit's own tooling and re-checks it.
+# See RUNBOOK_GITHUB_ACTIONS.md in the harness workspace for the full
+# procedure and the honest list of risks.
+#
+# BATCH MODE (Mad's order, 2026-12-08, after DIAGNOSIS_RUN_47946457430):
+# OpenRouter's free tier allows only 50 model requests/day per account and
+# one task needs 15-35+ calls, so a full 29-task dispatch starves mid-run.
+# Dispatch small batches instead: pass 3-4 task ids in the `tasks` input
+# (empty = all 29, the old behaviour) and the matrix runs at most
+# max-parallel: 2 jobs at a time. `combine` tolerates partial coverage, so
+# each day's batch adds its tasks' artifacts incrementally.
 #
 # The eval runs on OUR OWN model (the rules allow generating artifacts/ with
 # any model, then committing with model_api set to a google-cloud/<id>):
@@ -51,7 +59,7 @@ on:
         required: false
         default: ""
       tasks:
-        description: "Comma-separated dev task ids to run (empty = all 29)"
+        description: "Comma-separated dev task ids to run (empty = all 29). Batch mode: pass only 3-4 ids per dispatch — the free OpenRouter tier allows 50 model requests/day."
         required: false
         default: ""
       judge_model:
@@ -136,6 +144,9 @@ jobs:
     timeout-minutes: 355
     strategy:
       fail-fast: false
+      # Batch mode (see header): cap concurrency so a small-batch dispatch
+      # cannot burn the day's 50 free OpenRouter requests in parallel.
+      max-parallel: 2
       matrix:
         task: ${{ fromJSON(needs.setup.outputs.tasks) }}
     steps:
