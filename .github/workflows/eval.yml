@@ -367,6 +367,8 @@ jobs:
             ple/runs/${{ matrix.task }}/eval-exit-code.txt
             ple/runs/${{ matrix.task }}/artifacts/**
             ple/runs/${{ matrix.task }}/attempt1/harbor.log
+            ple/runs/${{ matrix.task }}/attempt*/jobs/dev/${{ matrix.task }}/*/agent/serve.log
+            ple/runs/${{ matrix.task }}/attempt*/jobs/dev/${{ matrix.task }}/*/agent/custom-openai.txt
           if-no-files-found: warn
           retention-days: 14
 
