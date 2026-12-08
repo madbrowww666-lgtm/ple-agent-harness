@@ -54,6 +54,18 @@ Two modes, chosen by `VERIFIER_MODE` (see `from_env`):
   their content scores. When nothing checkable is exposed (a world-app
   task whose products live behind MCP, say), the verdict is
   `unverified`, which passes: the gate never blocks on no evidence.
+
+  One more check rides on a run-start baseline: `serve.py` calls
+  `OracleVerifier.snapshot()` when the run begins, recording each
+  declared expectation's (exists, size, files, mtime). A task image may
+  SHIP its deliverable path (the dc_model tasks ship a starter
+  `output/solution.py`), and existence checks alone cannot tell that
+  starter from a produced file — run 47946457430 scored 0.0 on a task
+  whose untouched starter passed this gate. So `verify()` also fails a
+  baselined path that is byte- and mtime-identical to its run-start
+  state: unchanged since the run started means the agent did not
+  produce it. With no snapshot (or a failed one), the check is skipped
+  and the gate behaves exactly as before.
 """
 
 from __future__ import annotations
@@ -181,20 +193,29 @@ def format_check(path, ext):
 def probe(spec):
     path, task_dir = spec["path"], spec.get("task_dir")
     out = {"path": path, "active": True, "exists": False, "is_dir": False,
-           "size": 0, "files": 0, "format_ok": None, "format_detail": ""}
+           "size": 0, "files": 0, "mtime": 0.0, "format_ok": None,
+           "format_detail": ""}
     if task_dir and not os.path.isdir(task_dir):
         out["active"] = False
         return out
     if os.path.isdir(path):
-        out.update(exists=True, is_dir=True)
-        for _, _, names in os.walk(path):
+        out.update(exists=True, is_dir=True,
+                   mtime=os.path.getmtime(path))
+        for root, _, names in os.walk(path):
             out["files"] += len(names)
+            for name in names:
+                try:
+                    stamp = os.path.getmtime(os.path.join(root, name))
+                except OSError:
+                    continue
+                out["mtime"] = max(out["mtime"], stamp)
             if out["files"] > 100000:
                 break
         return out
     if not os.path.isfile(path):
         return out
-    out.update(exists=True, size=os.path.getsize(path))
+    out.update(exists=True, size=os.path.getsize(path),
+               mtime=os.path.getmtime(path))
     ok, detail = format_check(path, os.path.splitext(path)[1].lower())
     out.update(format_ok=ok, format_detail=detail)
     return out
@@ -285,6 +306,16 @@ class Verdict:
 
   def feedback(self) -> str:
     """Returns the message sent back to the model after a failure."""
+    if self.status == "unverified":
+      return (
+          "A local verifier could not confirm any deliverable before"
+          " this run ends: no file you produced could be checked. If"
+          " the task is complete, answer again with your summary and"
+          " name the path of each file you delivered, exactly as it"
+          " exists in the container. If the deliverables are not"
+          " produced yet, keep working and produce them now — do not"
+          " answer again until they exist."
+      )
     lines = [
         "A local verifier checked the deliverables before this run"
         " ends, and some are not in place yet:",
@@ -325,6 +356,63 @@ class OracleVerifier:
       dev_deliverables: tuple[tuple[str, str], ...] = DEV_DELIVERABLES,
   ):
     self.dev_deliverables = dev_deliverables
+    # Run-start probe rows by path, recorded by `snapshot()`; `None`
+    # until one is taken. The unchanged-since-start check in `verify()`
+    # compares against these rows and is skipped for paths without one.
+    self.baseline: dict[str, dict[str, Any]] | None = None
+
+  async def _probe(
+      self, session: taskbridge.Session, specs: list[dict[str, Any]]
+  ) -> dict[str, dict[str, Any]]:
+    """Runs the probe over `specs` in the container.
+
+    Args:
+      session: The task session, used for `write_file` and `exec`.
+      specs: Expectation specs as built by `expectations()`.
+
+    Returns:
+      The probe report rows keyed by path.
+
+    Raises:
+      taskbridge.TaskError: When the session refuses the probe.
+      KeyError: When the probe output carries no report.
+      ValueError: When the probe output is not JSON.
+    """
+    await session.write_file(PROBE_PATH, PROBE_SOURCE)
+    result = await session.exec(
+        "python3 "
+        + shlex.quote(PROBE_PATH)
+        + " "
+        + shlex.quote(
+            json.dumps([
+                {"path": s["path"], "task_dir": s["task_dir"]}
+                for s in specs
+            ])
+        ),
+        120,
+    )
+    report = json.loads(result["output"][result["output"].index("{"):])
+    return {r["path"]: r for r in report["results"]}
+
+  async def snapshot(self, session: taskbridge.Session) -> None:
+    """Records the declared expectations' state at the run's start.
+
+    Called by `serve.py` when the run begins. Only the task-message
+    and dev-set expectations are probed (no final message exists yet).
+    A failed snapshot leaves `baseline` as `None`, and `verify()` then
+    skips the unchanged check: the gate never blocks on its own
+    failure.
+
+    Args:
+      session: The task session, used for `write_file` and `exec`.
+    """
+    try:
+      probed = await self._probe(session, self.expectations(session, ""))
+    except (taskbridge.TaskError, KeyError, ValueError):
+      return
+    self.baseline = {
+        path: row for path, row in probed.items() if row["active"]
+    }
 
   def expectations(
       self, session: taskbridge.Session, final_message: str
@@ -385,23 +473,7 @@ class OracleVerifier:
     """
     specs = self.expectations(session, final_message)
     try:
-      await session.write_file(PROBE_PATH, PROBE_SOURCE)
-      result = await session.exec(
-          "python3 "
-          + shlex.quote(PROBE_PATH)
-          + " "
-          + shlex.quote(
-              json.dumps([
-                  {"path": s["path"], "task_dir": s["task_dir"]}
-                  for s in specs
-              ])
-          ),
-          120,
-      )
-      report = json.loads(
-          result["output"][result["output"].index("{"):]
-      )
-      probed = {r["path"]: r for r in report["results"]}
+      probed = await self._probe(session, specs)
     except (taskbridge.TaskError, KeyError, ValueError) as exc:
       return Verdict(
           self.mode,
@@ -428,19 +500,44 @@ class OracleVerifier:
             if ok
             else "directory is empty",
         ))
-        continue
-      checks.append(Check(
-          label,
-          path,
-          row["size"] > 0,
-          f"{row['size']} bytes" if row["size"] > 0 else "empty file",
-      ))
-      if row["format_ok"] is not None:
+      else:
         checks.append(Check(
-            f"format[{source}]",
+            label,
             path,
-            bool(row["format_ok"]),
-            row["format_detail"],
+            row["size"] > 0,
+            f"{row['size']} bytes" if row["size"] > 0 else "empty file",
+        ))
+        if row["format_ok"] is not None:
+          checks.append(Check(
+              f"format[{source}]",
+              path,
+              bool(row["format_ok"]),
+              row["format_detail"],
+          ))
+      base = (self.baseline or {}).get(path)
+      if base and base["exists"]:
+        # The path already held content when the run started (a task
+        # image may ship its deliverable as a starter): only a changed
+        # state proves the agent produced it. Files compare on size +
+        # mtime, directories on file count + newest mtime.
+        if row["is_dir"]:
+          unchanged = (
+              row["files"] == base["files"]
+              and row["mtime"] == base["mtime"]
+          )
+        else:
+          unchanged = (
+              row["size"] == base["size"]
+              and row["mtime"] == base["mtime"]
+          )
+        checks.append(Check(
+            f"changed[{source}]",
+            path,
+            not unchanged,
+            "unchanged since the run started — still the file the"
+            " task shipped with, not a produced deliverable"
+            if unchanged
+            else "changed since the run started",
         ))
     failed = [c for c in checks if not c.ok]
     if failed:

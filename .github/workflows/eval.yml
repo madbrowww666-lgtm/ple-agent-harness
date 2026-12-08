@@ -253,10 +253,17 @@ jobs:
         # Command shape from ple/eval/README.md ("Run the dev set"):
         #   uv run python eval/run.py <entry> --env-file local.env [--tasks id]
         # --trials 1: one task per job; parallelism comes from the matrix.
-        # This step FAILS the job when eval fails (no continue-on-error):
-        # run 47891733467 proved a silent green job hides 0 evaluated tasks.
-        # The exit code is still recorded first, and the upload step runs
-        # with if: always(), so results.json / harbor.log still land.
+        # The step's verdict comes from the own-task checker below, NOT
+        # from eval's raw exit code: eval/run.py exits 1 whenever ANY dev
+        # task is unmeasured, and in a single-task matrix job the other
+        # 28 are absent by construction — run 47946457430 marked every
+        # job failed (and Merge was skipped) although each task had run
+        # and been measured. The job now fails only when its OWN task
+        # has no measured row in its own results.json. Run 47891733467's
+        # failure mode still goes red: a rejected submission produces no
+        # results.json at all, so the checker fails. eval's exit code is
+        # still recorded, and the upload step runs with if: always(), so
+        # results.json / harbor.log land either way.
         # mkdir -p first: eval dies before creating the out dir when the
         # submission is invalid, and the exit-code write must not fail too.
         run: |
@@ -269,7 +276,25 @@ jobs:
             --trials 1
           rc=$?
           echo "$rc" > 'runs/${{ matrix.task }}/eval-exit-code.txt'
-          exit $rc
+          cat > /tmp/check_own_task.py <<'PYEOF'
+          import json, sys
+          task, path = sys.argv[1], sys.argv[2]
+          try:
+              data = json.load(open(path))
+          except Exception as exc:
+              print(f"own-task check: no readable results.json ({exc})")
+              sys.exit(1)
+          rows = [t for t in data.get("tasks", []) if t.get("id") == task]
+          if not rows:
+              print(f"own-task check: no row for {task} in results.json")
+              sys.exit(1)
+          row = rows[0]
+          print(f"own-task check: {task} measured={row.get('measured')}"
+                f" score={row.get('score')} status={row.get('status')}")
+          sys.exit(0 if row.get("measured") else 1)
+          PYEOF
+          python3 /tmp/check_own_task.py '${{ matrix.task }}' \
+            'runs/${{ matrix.task }}/results.json'
 
       - name: Upload run output
         if: always()
@@ -288,6 +313,13 @@ jobs:
   combine:
     name: Merge artifacts and kit-check the assembled entry
     needs: [eval]
+    # Assemble whatever the matrix produced, even when some (or all)
+    # eval jobs are marked failed: a failed job may still have uploaded
+    # a fully measured task run (run 47946457430: Merge was skipped and
+    # the per-task artifacts were stranded). The kit check below is the
+    # real gate for the assembled entry. Skipped/cancelled eval (e.g.
+    # validate failed upstream) still skips Merge.
+    if: ${{ always() && (needs.eval.result == 'success' || needs.eval.result == 'failure') }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -317,7 +349,13 @@ jobs:
         #   uv run python -m kit artifacts <entry> --from <run dir>
         working-directory: ple
         run: |
-          for d in ../runs-dl/run-*; do
+          shopt -s nullglob
+          runs=(../runs-dl/run-*)
+          if [ ${#runs[@]} -eq 0 ]; then
+            echo "no run-* artifacts were downloaded — nothing to merge"
+            exit 1
+          fi
+          for d in "${runs[@]}"; do
             echo "== merging $d"
             uv run python -m kit artifacts ../entry-final --from "$d"
           done
@@ -338,12 +376,17 @@ jobs:
         working-directory: ple
         run: uv run python -m kit check ../entry-final | tee kit-check.log
 
-      - name: Summarize scores and fail if any task is unmeasured
+      - name: Summarize scores (fail only when nothing was measured)
         run: |
           cat > /tmp/summarize.py <<'PYEOF'
           # results.json schema (ple/eval/run.py, write_results): top-level
           # "tasks" is a LIST of per-task dicts with id/score/measured/status,
           # plus top-level "unmeasured": [ids] and "complete": bool.
+          # Partial coverage is REPORTED, not fatal: the kit check above
+          # is the gate for the assembled entry, and a run may legitimately
+          # cover only some tasks (e.g. an external quota cut it short).
+          # This step fails only when no task was measured at all, i.e.
+          # the assembled entry carries no evidence.
           import glob, json, os, sys
           rows, unmeasured = [], []
           for path in sorted(glob.glob("runs-dl/run-*/results.json")):
@@ -372,7 +415,8 @@ jobs:
           if summary:
               with open(summary, "a") as fh:
                   fh.write(report + "\n")
-          sys.exit(1 if (unmeasured or not rows) else 0)
+          measured = len(rows) - len(unmeasured)
+          sys.exit(1 if measured == 0 else 0)
           PYEOF
           python3 /tmp/summarize.py
 

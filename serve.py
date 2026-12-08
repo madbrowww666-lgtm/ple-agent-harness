@@ -26,8 +26,9 @@ Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
 cumulative per-task token budget for the bridge's budget clamp,
 `taskbridge.TokenBudget`), `VERIFIER_MODE` (default `oracle`: the local
 verifier in `verifier.py` checks the deliverables when the agent declares
-the task done, and one failed verdict earns one retry with the verdict
-as feedback; `nop` accepts everything, `off` disables the gate), and
+the task done, and one failed or unverified verdict earns one retry with
+the verdict as feedback; `nop` accepts everything, `off` disables the
+gate), and
 `REASONING_EFFORT` (default `max` for Claude,
 GLM, GPT-6 and DeepSeek-V4, `high` for other models).
 """
@@ -840,9 +841,12 @@ class Agent:
     )
     # OUR CUSTOMIZATION: the local verifier gate (verifier.py) — when
     # the agent declares the task done, the deliverables it claims are
-    # checked in the container before the run ends; a failed verdict is
-    # fed back for a single retry. `None` (VERIFIER_MODE=off) skips the
-    # gate entirely.
+    # checked in the container before the run ends; a failed or
+    # unverified verdict is fed back for a single retry. The oracle
+    # also baselines the declared deliverables at run start (see
+    # `snapshot` in run()), so a starter file the task image shipped
+    # cannot pass as a produced deliverable. `None` (VERIFIER_MODE=off)
+    # skips the gate entirely.
     self.verifier = verifier.from_env()
     self.verify_retries = 0
 
@@ -872,6 +876,15 @@ class Agent:
         },
         {"role": "user", "content": self.session.instruction},
     ]
+    # OUR CUSTOMIZATION: baseline the declared deliverables' state
+    # before the first model call, so the verifier gate can tell a
+    # produced file from the starter a task image ships with (run
+    # 47946457430: an untouched starter solution.py passed the gate
+    # and the run scored 0.0). A verifier without `snapshot` (the nop
+    # control) simply skips this.
+    snapshot = getattr(self.verifier, "snapshot", None)
+    if snapshot is not None:
+      await snapshot(self.session)
     # head: the text of an answer cut off at the output limit
     nudges, head = 0, ""
     while True:
@@ -993,11 +1006,16 @@ class Agent:
   async def verify_gate(self, final_text: str) -> bool:
     """Runs the local verifier over the deliverables the agent claims.
 
-    The verdict is always written to the task log. Only an explicit
-    failure spends the single retry: its feedback is appended as a user
-    message and the caller continues the loop. A passed or unverified
-    verdict, a disabled gate, and a failure after the retry was spent
-    all let the run end.
+    The verdict is always written to the task log. A failed verdict
+    spends the single retry: its feedback is appended as a user message
+    and the caller continues the loop. An unverified verdict — the
+    agent declared done but nothing it produced could be checked —
+    spends the retry too, with feedback asking it to name each
+    deliverable's path (which makes them claimed expectations the
+    oracle can check) or to keep working; run 47946457430 ended runs
+    on an unverifiable greeting with the deliverable untouched. After
+    the retry is spent, a passed or unverified verdict, and a disabled
+    gate, all let the run end.
 
     Args:
       final_text: The agent's closing summary (or the session's final
@@ -1012,7 +1030,7 @@ class Agent:
     verdict = await self.verifier.verify(self.session, final_text)
     await self.session.log(verdict.summary())
     if (
-        verdict.status != "fail"
+        verdict.status == "pass"
         or self.verify_retries >= verifier.MAX_RETRIES
     ):
       return False
